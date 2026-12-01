@@ -1,0 +1,619 @@
+# Engineering Concepts & Project Retrospective
+
+> This document closes the Intel Image Classification project from an engineering perspective.
+> It covers the core principles behind every design decision, what we tested, what we found,
+> and what the results actually mean — beyond just accuracy numbers.
+
+---
+
+## Table of Contents
+
+1. [The Core Problem](#1-the-core-problem)
+2. [Transfer Learning — Why and How It Works](#2-transfer-learning--why-and-how-it-works)
+3. [Frozen vs Unfrozen Backbone — The Most Important Decision](#3-frozen-vs-unfrozen-backbone--the-most-important-decision)
+4. [Data Augmentation — Controlled Regularization](#4-data-augmentation--controlled-regularization)
+5. [Loss Function — Weighted Cross-Entropy](#5-loss-function--weighted-cross-entropy)
+6. [Optimizer and Learning Rate Analysis](#6-optimizer-and-learning-rate-analysis)
+7. [Architecture Comparison — Engineering Tradeoffs](#7-architecture-comparison--engineering-tradeoffs)
+8. [Vision Transformer vs CNN — A Conceptual Shift](#8-vision-transformer-vs-cnn--a-conceptual-shift)
+9. [Evaluation Methodology — Why Accuracy Alone Is Insufficient](#9-evaluation-methodology--why-accuracy-alone-is-insufficient)
+10. [Controlled Experiment Protocol — Scientific Rigor in ML](#10-controlled-experiment-protocol--scientific-rigor-in-ml)
+11. [Framework Migration — Keras to PyTorch](#11-framework-migration--keras-to-pytorch)
+12. [Overfitting vs Underfitting — What We Observed](#12-overfitting-vs-underfitting--what-we-observed)
+13. [Engineering Conclusions](#13-engineering-conclusions)
+
+---
+
+## 1. The Core Problem
+
+**Task**: classify a 150x150 RGB image into one of 6 scene categories:
+`buildings | forest | glacier | mountain | sea | street`
+
+**Dataset**: Intel Image Classification (Kaggle)
+- 14,034 training images, 3,000 test images
+- Moderately balanced classes (no extreme minority — range 2,191–2,512 per class in train)
+- All images from real-world outdoor photography, with natural visual similarity between classes
+  (e.g., mountain vs glacier, sea vs sky in street shots)
+
+**Why this is non-trivial**:
+- Visual ambiguity exists at class boundaries (glacier peaks look like mountains)
+- A naive classifier trained from scratch on 14k images would overfit badly
+- The real engineering challenge is choosing HOW to leverage pretrained knowledge
+
+---
+
+## 2. Transfer Learning — Why and How It Works
+
+### The Core Principle
+
+A CNN trained on ImageNet (1.2M images, 1000 classes) has already learned hierarchical feature
+detectors in its convolutional layers:
+- Early layers: edges, gradients, textures
+- Mid layers: shapes, patterns, object parts
+- Late layers: high-level semantics (wheels, faces, clouds)
+
+These features are partially transferable to new visual domains. Instead of learning all of this
+from 14k images (which would fail), we import the weights and adapt only what is necessary.
+
+### What We Did
+
+```
+Pretrained backbone (ImageNet weights)
+    └── Feature extractor (convolutional layers)
+          └── Custom classification head
+                ├── GlobalAveragePooling
+                ├── Dropout(0.5)
+                ├── Linear(512)
+                └── Linear(6) + Softmax
+```
+
+The head is random-initialized and trained from scratch. The backbone starts pretrained.
+
+### Baseline Strategy (Keras)
+
+- ResNet50V2, frozen backbone
+- Only the classification head is trained
+- Result: **89.50%** — strong starting point, no compute wasted on relearning ImageNet features
+
+---
+
+## 3. Frozen vs Unfrozen Backbone — The Most Important Decision
+
+### What "Frozen" Means
+
+When frozen, backbone weights have `requires_grad = False`. Gradients are not computed or applied.
+The backbone acts as a fixed feature extractor — fast, stable, but limited.
+
+### What "Unfrozen" Means
+
+All parameters receive gradients. The entire network fine-tunes end-to-end.
+Risks: catastrophic forgetting, training instability without a low LR, overfitting on small data.
+
+### What We Measured
+
+| State | Best Test Acc | Notes |
+|---|---:|---|
+| Frozen backbone | 92.03% | ceiling hit quickly; no domain adaptation |
+| Unfrozen backbone | 93.97% | +1.94pp over best frozen; requires lower LR |
+
+**Conclusion**: Unfreezing was the single largest improvement in the entire project (+2.07pp over
+the frozen anchor baseline). The model needed to adapt mid-level features to the specific texture
+of glaciers, forests, and street scenes — features ImageNet pre-training only partially captures.
+
+**Why it works**: ImageNet classes include many indoor objects. Outdoor scene textures
+(ice, vegetation density, urban geometry) benefit from domain-specific adaptation.
+
+**Why it is risky without care**: With LR=0.001 and unfrozen weights, the pretrained features
+can be destroyed in early epochs. We used LR=1e-5 for unfrozen runs — 100x lower than the frozen LR.
+
+---
+
+## 4. Data Augmentation — Controlled Regularization
+
+### What We Tested
+
+Three augmentation levels:
+
+| Level | Transforms Applied |
+|---|---|
+| None | Resize + Normalize only |
+| Basic | Random horizontal flip + small random crop |
+| Extreme | Flip + crop + color jitter (brightness, contrast, saturation, hue) |
+
+### Results
+
+| Augmentation | Frozen Backbone Acc | Unfrozen Backbone Acc |
+|---|---:|---:|
+| None | 91.23% | 93.30% |
+| Extreme | 92.03% | 93.97% |
+
+### Key Insight
+
+Augmentation alone gave **+0.80pp** (frozen). Unfreezing alone gave **+2.07pp**.
+Combined, they reached **+2.74pp** — slightly less than additive, suggesting partial overlap
+in their regularization effects.
+
+### Why Augmentation Helps Here
+
+With 14k images, the model can memorize training samples. Augmentation creates synthetic
+variation that forces the model to learn invariant features rather than specific pixel patterns.
+Color jitter is especially relevant: forest and glacier images have consistent dominant hues —
+without jitter, the model might over-rely on color statistics rather than texture/structure.
+
+---
+
+## 5. Loss Function — Weighted Cross-Entropy
+
+### Standard Cross-Entropy
+
+$$\mathcal{L} = -\sum_{c=1}^{C} y_c \log(\hat{p}_c)$$
+
+Penalizes confident wrong predictions exponentially. Works well for balanced classes.
+
+### Why We Added Class Weights
+
+Even with moderate imbalance (2,191 buildings vs 2,512 mountains), cross-entropy can bias
+toward majority classes over many epochs. We computed inverse-frequency weights:
+
+```python
+class_weights = total_samples / (num_classes * class_counts)
+```
+
+These weights scale the loss contribution per sample — a misclassified minority sample
+contributes more to the loss than a majority sample.
+
+### Impact
+
+Confusion matrix analysis showed improved recall on `buildings` (smallest class) compared
+to unweighted runs. The weighted loss prevented the model from "giving up" on harder classes.
+
+---
+
+## 6. Optimizer and Learning Rate Analysis
+
+### Optimizer: Adam
+
+Adam combines momentum (first moment) with adaptive per-parameter learning rates (second moment):
+
+$$m_t = \beta_1 m_{t-1} + (1-\beta_1) g_t$$
+$$v_t = \beta_2 v_{t-1} + (1-\beta_2) g_t^2$$
+$$\theta_{t+1} = \theta_t - \frac{\alpha}{\sqrt{v_t} + \epsilon} m_t$$
+
+Benefits over SGD for this project: faster convergence, less sensitivity to initial LR,
+handles sparse gradients in the classification head well.
+
+### Learning Rate Experiments
+
+| LR | Frozen Acc | Notes |
+|---|---:|---|
+| 0.001 | 91.23% | too high for late-stage fine-tuning |
+| 0.0001 | 91.63% | best frozen LR |
+| 0.00001 | 91.17% | too slow — underfits within patience window |
+
+For **unfrozen** runs, LR=0.0001 caused slight instability in early epochs.
+LR=0.00001 was more stable and reached **93.97%** with extreme augmentation.
+
+**Practical rule confirmed**: frozen fine-tuning tolerates higher LR; unfrozen fine-tuning
+requires LR ≥ 10x lower to protect pretrained feature integrity.
+
+### Learning Rate Scheduling
+
+ReduceLROnPlateau (patience=2, factor=0.5) was used. When validation loss plateaued,
+LR was halved automatically. This was critical for unfrozen runs where loss oscillated
+before stabilizing around epoch 6-8.
+
+---
+
+## 7. Architecture Comparison — Engineering Tradeoffs
+
+All five architectures were evaluated under identical conditions:
+- LR=1e-5, batch=32, extreme augmentation, unfrozen, dropout=0.5, patience=5
+
+| Architecture | Year | Design Philosophy | Test Acc | Params | Train Time |
+|---|---|---|---:|---:|---:|
+| ResNet50 | 2015 | Residual connections prevent vanishing gradients | 93.97% | 25.6M | 31.6 min |
+| EfficientNetB0 | 2019 | Compound scaling (depth/width/resolution) | 93.60% | 5.3M | 28.8 min |
+| MobileNetV2 | 2018 | Depthwise separable convolutions for speed | 93.03% | 3.4M | 20.8 min |
+| DenseNet121 | 2016 | Dense connections — every layer sees all prior features | 94.07% | 8.0M | 216.6 min |
+| ViT-B/16 | 2020 | Pure attention, no convolutions | 94.43% | 86.6M | 198.3 min |
+
+### Key Engineering Observations
+
+**EfficientNetB0** achieves 93.60% with only 5.3M params — 5× fewer than ResNet50.
+For a deployment scenario, this is the correct engineering choice.
+
+**MobileNetV2** is 20 minutes to train and 3.4M params. For a mobile deployment or
+embedded edge device, this is the baseline you start with — not ResNet50.
+
+**DenseNet121** achieves 94.07% but takes 216 minutes. The dense feature reuse
+adds representational power but at severe compute cost. Not justified here.
+
+**ViT-B/16** wins at 94.43% but needs 198 minutes and 86.6M params. On a dataset of only
+14k images, attention heads may be partially under-utilized — ViT typically benefits from
+larger datasets (100k+). The result here is likely driven by the pretrained ImageNet-21k weights.
+
+### The Real Winner
+
+For this specific task (6-class outdoor scene, 14k images, GPU available):
+
+> **ResNet50 unfrozen + extreme augmentation** — 93.97% in 31.6 minutes.
+> Accuracy within 0.46pp of ViT, at 6× less training time, 3.4× fewer parameters.
+
+---
+
+## 8. Vision Transformer vs CNN — A Conceptual Shift
+
+### How CNNs See Images
+
+CNNs apply local filters (kernels) that slide across spatial positions. Each filter detects
+a local pattern. Hierarchical stacking builds up from edges → textures → shapes → semantics.
+
+**Inductive bias**: CNNs assume local spatial correlation (nearby pixels are related).
+This is a strong prior for natural images and makes CNNs sample-efficient.
+
+### How ViT Sees Images
+
+ViT splits the image into fixed patches (16×16 for ViT-B/16) and treats each patch as a token.
+Self-attention computes pairwise relationships between ALL patches simultaneously:
+
+$$\text{Attention}(Q, K, V) = \text{softmax}\left(\frac{QK^T}{\sqrt{d_k}}\right) V$$
+
+**No spatial locality assumption**: a patch at the top-left can directly attend to a patch
+at the bottom-right. This allows global context modeling that CNNs achieve only in deep layers.
+
+### Why ViT Won Here (Barely)
+
+- Pretrained on ImageNet-21k (14M images) — significantly more data than CNNs here
+- Global attention is beneficial for scene-level classification where whole-image context matters
+  (e.g., distinguishing "mountain" from "glacier" may require seeing the whole skyline)
+- With only 14k training images, ViT's power is mostly in its pretrained representations,
+  not in learning new patterns — the fine-tuning margin over CNNs is narrow (0.36pp over DenseNet)
+
+---
+
+## 9. Evaluation Methodology — Why Accuracy Alone Is Insufficient
+
+### Accuracy
+
+$$\text{Accuracy} = \frac{\text{Correct predictions}}{\text{Total predictions}}$$
+
+Intuitive but hides per-class behavior. A model that fails on `glacier` but excels on `forest`
+can still show 93% accuracy.
+
+### Confusion Matrix
+
+Shows which classes get confused with which. Key patterns observed:
+- `mountain` ↔ `glacier` had the highest confusion rate — visually similar (rocky peaks + snow)
+- `sea` and `street` were rarely confused — distinct color and texture profiles
+- `buildings` had the lowest recall in early frozen runs — smallest class, weighted loss helped
+
+### Classification Report (Precision / Recall / F1)
+
+- **Precision**: of all predictions for class X, how many were correct?
+- **Recall**: of all true class X samples, how many did we catch?
+- **F1**: harmonic mean — penalizes imbalance between precision and recall
+
+For safety-critical applications, recall on the hard class matters more than average accuracy.
+
+### ROC / PR Curves
+
+Precision-Recall curves are more informative than ROC when classes are imbalanced.
+We plotted per-class PR curves to verify that the weighted loss actually improved recall
+on minority classes — it did for `buildings`.
+
+---
+
+## 10. Controlled Experiment Protocol — Scientific Rigor in ML
+
+### The Problem with Ad-hoc ML
+
+Most practitioners change multiple variables at once. When accuracy improves, they cannot
+attribute the gain to a specific change. This leads to cargo-cult ML — repeating configurations
+that worked without understanding why.
+
+### Our Protocol
+
+**Rule**: change exactly one variable per run relative to a fixed anchor baseline.
+
+```
+Anchor: resnet50_lr0.001_bs32_aug_None_frozen_True → 91.23%
+
+Run A: change LR to 0.0001 → 91.63%  (delta: +0.40pp, cause: LR)
+Run B: change aug to extreme → 92.03% (delta: +0.80pp, cause: augmentation)
+Run C: unfreeze backbone → 93.30%     (delta: +2.07pp, cause: unfreezing)
+```
+
+Each delta has a single cause. Interactions are tested explicitly (e.g., unfreeze + extreme aug).
+
+### Why This Matters
+
+Without this protocol, we might have unfrozen + augmented + changed LR simultaneously and
+seen +2.74pp — and incorrectly concluded that augmentation was the key driver.
+Controlled experiments showed: **unfreezing >> augmentation >> LR adjustment**.
+
+### Artifacts
+
+Every run saved:
+- `*_metadata.json`: LR, batch, aug mode, frozen flag, test accuracy, test loss, train time
+- `experiments_log.json`: all runs consolidated for comparison
+- Model checkpoint `.pt` file
+
+This made every experiment reproducible and auditable.
+
+---
+
+## 11. Framework Migration — Keras to PyTorch
+
+### Why Migrate?
+
+Keras abstracts away training loops, device management, and gradient flow. This is productive
+but hides the mechanics. PyTorch requires explicit implementation of everything — which forces
+understanding.
+
+### What Changed Conceptually
+
+| Concept | Keras | PyTorch |
+|---|---|---|
+| Data loading | `ImageDataGenerator` + `flow_from_directory` | `ImageFolder` + `DataLoader` |
+| Model definition | `model = Sequential([...])` | `class MyModel(nn.Module)` |
+| Training loop | `model.fit(train_gen, ...)` | explicit `for epoch / for batch` loop |
+| Loss + optimizer | `model.compile(loss=..., optimizer=...)` | `criterion = nn.CrossEntropyLoss()` / `optimizer.step()` |
+| GPU handling | automatic (backend) | explicit `model.to(device)`, `x.to(device)` |
+| Checkpointing | `ModelCheckpoint` callback | manual `torch.save(model.state_dict(), ...)` |
+| Gradient computation | automatic | `optimizer.zero_grad()` → `loss.backward()` → `optimizer.step()` |
+
+### Key Engineering Insight
+
+PyTorch's explicit control over every step is a feature, not a bug. When debugging a training
+instability, you can print gradient norms, inspect individual batch losses, or interrupt mid-epoch.
+Keras hides all of this behind callbacks — useful for speed, limiting for diagnosis.
+
+### Results Comparison
+
+| Pipeline | Best Acc | Notes |
+|---|---:|---|
+| Keras (ResNet50V2 frozen) | 89.50% | reference floor |
+| PyTorch (ResNet50 unfrozen + aug) | 93.97% | practical best |
+| PyTorch (ViT-B/16) | 94.43% | absolute best |
+
+The Keras-to-PyTorch delta (+4.93pp) reflects both the framework migration AND the more
+systematic experiment methodology applied in the PyTorch stage.
+
+---
+
+## 12. Overfitting vs Underfitting — What We Observed
+
+### Underfitting Signals (early frozen runs)
+
+- Training loss and validation loss both high and flat after epoch 3
+- LR=0.00001 with frozen backbone: validation accuracy plateaued at 91.17% — patience triggered early
+- Cause: learning rate too small to meaningfully update the classification head weights
+
+### Overfitting Signals (unfrozen runs, no augmentation)
+
+- Training accuracy reached ~97% while validation accuracy plateaued at ~93%
+- Training loss continued decreasing while validation loss leveled or slightly increased
+- Mitigation: dropout=0.5 in classification head, augmentation, early stopping (patience=5)
+
+### What the Training Curves Showed
+
+The training curves (`assets/training_curves.png`) show:
+- Frozen runs: fast convergence in 5-8 epochs, small train/val gap
+- Unfrozen runs: slower convergence (10-15 epochs), larger initial gap that narrows with augmentation
+- ViT: irregular early epochs (attention heads redistributing), then stable improvement after epoch 5
+
+---
+
+## 13. Engineering Conclusions
+
+### What We Set Out to Answer
+
+1. Can transfer learning close the gap to production-grade accuracy on a small dataset?
+2. Which training strategy choices have the largest impact on final accuracy?
+3. Is there a cost-effective architecture for this specific task?
+4. Does framework choice (Keras vs PyTorch) affect engineering clarity and final results?
+
+### Answers
+
+**1. Yes** — transfer learning with fine-tuning reaches 93.97–94.43% on 14k images.
+A model trained from scratch on the same data would likely plateau below 80%.
+
+**2. Backbone unfreezing dominates** (+2.07pp), followed by augmentation (+0.80pp),
+followed by LR tuning (+0.40pp). Batch size had negligible impact. Priority order matters.
+
+**3. ResNet50 is the cost-effective choice** — 93.97% in 31.6 minutes, 25.6M params.
+EfficientNetB0 is better if model size is a hard constraint (5.3M, 93.60%).
+ViT only makes sense if training time and memory are not constraints AND the dataset is large.
+
+**4. Keras is faster to prototype; PyTorch is better for engineering discipline**.
+The migration forced explicit understanding of every pipeline component and enabled
+fine-grained debugging that Keras callbacks cannot provide.
+
+### What Would Come Next (If This Were a Production System)
+
+- Test-time augmentation (TTA) — average predictions across augmented views of each test image
+- Model ensembling — weighted average of ResNet50 + EfficientNetB0 predictions
+- Hyperparameter search — Optuna/Ray Tune over LR, dropout, augmentation intensity
+- Grad-CAM visualization — confirm the model attends to scene content, not image artifacts
+- Calibration — temperature scaling to ensure predicted probabilities are meaningful
+- Deployment — ONNX export, quantization (INT8) for inference speed
+
+---
+
+*This document was written as a retrospective after completing all 5 stages of the assignment.
+Every claim in this document is grounded in experimental results from `notebooks/models/experiments_log.json`
+and the training runs in `notebooks/pytorch_solve.ipynb`.*
+
+We plotted per-class PR curves to verify that the weighted loss actually improved recall
+on minority classes — it did for `buildings`.
+
+---
+
+## 10. Controlled Experiment Protocol — Scientific Rigor in ML
+
+### The Problem with Ad-hoc ML
+
+Most practitioners change multiple variables at once. When accuracy improves, they cannot
+attribute the gain to a specific change. This leads to cargo-cult ML — repeating configurations
+that worked without understanding why.
+
+### Our Protocol
+
+**Rule**: change exactly one variable per run relative to a fixed anchor baseline.
+
+```
+Anchor: resnet50_lr0.001_bs32_aug_None_frozen_True → 91.23%
+
+Run A: change LR to 0.0001        → 91.63%  (+0.40pp — cause: LR)
+Run B: change aug to extreme       → 92.03%  (+0.80pp — cause: augmentation)
+Run C: unfreeze backbone           → 93.30%  (+2.07pp — cause: unfreezing)
+Run D: unfreeze + extreme aug      → 93.97%  (+2.74pp — interaction effect)
+```
+
+Each delta has a single cause. Interactions tested explicitly.
+
+**Conclusion**: unfreezing >> augmentation >> LR. Without this protocol we would have changed
+all three at once and incorrectly concluded augmentation was the main driver.
+
+### Artifacts
+
+Every run saved:
+- `*_metadata.json` — LR, batch, aug, frozen flag, test accuracy, test loss, train time
+- `experiments_log.json` — all runs consolidated
+- Model checkpoint `.pt` file
+
+---
+
+## 11. Framework Migration — Keras to PyTorch
+
+### What Changed Conceptually
+
+| Concept | Keras | PyTorch |
+|---|---|---|
+| Data loading | `ImageDataGenerator` | `ImageFolder` + `DataLoader` |
+| Model definition | `Sequential([...])` | `class MyModel(nn.Module)` |
+| Training loop | `model.fit(...)` | explicit `for epoch / for batch` loop |
+| Loss + optimizer | `model.compile(...)` | `criterion` / `optimizer.step()` |
+| GPU handling | automatic | explicit `.to(device)` |
+| Checkpointing | `ModelCheckpoint` callback | `torch.save(state_dict)` |
+
+### Key Engineering Insight
+
+PyTorch's explicit control is a feature, not a bug. When debugging training instability you can
+print gradient norms, inspect batch losses, interrupt mid-epoch. Keras hides this behind callbacks.
+
+### Results Comparison
+
+| Pipeline | Best Acc | Notes |
+|---|---:|---|
+| Keras (ResNet50V2 frozen) | 89.50% | reference floor |
+| PyTorch (ResNet50 unfrozen + aug) | 93.97% | practical best |
+| PyTorch (ViT-B/16) | 94.43% | absolute best |
+
+The +4.93pp delta reflects both framework migration AND the more systematic experiment
+methodology applied in the PyTorch stage.
+
+---
+
+## 12. Overfitting vs Underfitting — What We Observed
+
+### Underfitting Signals
+
+- LR=1e-5 with frozen backbone: accuracy plateaued at 91.17% — patience triggered early
+- Cause: LR too small to meaningfully update the classification head within the patience window
+
+### Overfitting Signals
+
+- Unfrozen runs without augmentation: training accuracy ~97%, validation ~93%
+- Training loss kept dropping while validation loss plateaued
+- Mitigation: dropout=0.5, extreme augmentation, early stopping (patience=5)
+
+### What the Training Curves Show
+
+- Frozen runs: fast convergence (5-8 epochs), small train/val gap
+- Unfrozen runs: slower (10-15 epochs), larger initial gap that narrows with augmentation
+- ViT: irregular early epochs (attention heads redistributing), stable improvement after epoch 5
+
+---
+
+## 13. Engineering Conclusions
+
+### Priority Order of Improvements (measured, not assumed)
+
+1. **Unfreeze backbone** → +2.07pp (domain adaptation of mid-level features)
+2. **Data augmentation (extreme)** → +0.80pp (regularization, color invariance)
+3. **Learning rate tuning** → +0.40pp (marginal at frozen stage)
+4. **Batch size** → ±0.07pp (negligible — not worth tuning early)
+
+### Architecture Selection Guide for This Task
+
+| Constraint | Best Choice | Accuracy |
+|---|---|---:|
+| No constraint | ViT-B/16 | 94.43% |
+| Training time < 40 min | ResNet50 | 93.97% |
+| Model size < 6M params | EfficientNetB0 | 93.60% |
+| Edge/mobile deployment | MobileNetV2 | 93.03% |
+
+### What Would Come Next in Production
+
+- **Test-time augmentation (TTA)** — average predictions over augmented views
+- **Ensembling** — weighted average of ResNet50 + EfficientNetB0
+- **Hyperparameter search** — Optuna over LR, dropout, augmentation intensity
+- **Grad-CAM** — verify model attends to scene content, not image artifacts
+- **Calibration** — temperature scaling for meaningful confidence scores
+- **Deployment** — ONNX export + INT8 quantization for inference speed
+
+---
+
+*Every claim in this document is grounded in experimental results from
+`notebooks/models/experiments_log.json` and `notebooks/pytorch_solve.ipynb`.*
+
+### Underfitting Signals
+
+- LR=1e-5 with frozen backbone: accuracy plateaued at 91.17% — patience triggered early
+- Cause: LR too small to meaningfully update the classification head within the patience window
+
+### Overfitting Signals
+
+- Unfrozen runs without augmentation: training accuracy ~97%, validation ~93%
+- Training loss kept dropping while validation loss plateaued
+- Mitigation: dropout=0.5, extreme augmentation, early stopping (patience=5)
+
+### What the Training Curves Show
+
+- Frozen runs: fast convergence (5-8 epochs), small train/val gap
+- Unfrozen runs: slower (10-15 epochs), larger initial gap that narrows with augmentation
+- ViT: irregular early epochs (attention heads redistributing), stable after epoch 5
+
+---
+
+## 13. Engineering Conclusions
+
+### Priority Order of Improvements
+
+1. **Unfreeze backbone** +2.07pp — domain adaptation of mid-level features
+2. **Extreme augmentation** +0.80pp — regularization, color invariance
+3. **Learning rate tuning** +0.40pp — marginal at frozen stage
+4. **Batch size** +-0.07pp — negligible
+
+### Architecture Selection Guide
+
+| Constraint | Best Choice | Accuracy |
+|---|---|---|
+| No constraint | ViT-B/16 | 94.43% |
+| Training time < 40 min | ResNet50 | 93.97% |
+| Model size < 6M params | EfficientNetB0 | 93.60% |
+| Edge deployment | MobileNetV2 | 93.03% |
+
+### What Would Come Next in Production
+
+- Test-time augmentation (TTA) — average predictions over augmented views
+- Ensembling — weighted average of ResNet50 + EfficientNetB0
+- Hyperparameter search — Optuna over LR, dropout, augmentation intensity
+- Grad-CAM — verify model attends to scene content, not image artifacts
+- ONNX export + INT8 quantization for deployment
+
+---
+
+*Every claim is grounded in experimental results from*
+*`notebooks/models/experiments_log.json` and `notebooks/pytorch_solve.ipynb`.*
