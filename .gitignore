@@ -1,0 +1,60 @@
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
+.Python
+*.egg
+*.egg-info/
+dist/
+build/
+.eggs/
+
+# Virtual environments
+cv_env/
+cv_env_py311/
+venv/
+.venv/
+env/
+
+# Jupyter
+.ipynb_checkpoints/
+*.ipynb_checkpoints
+
+# Data (large dataset - do not commit)
+seg_train/
+seg_test/
+seg_pred/
+data/raw/
+data/processed/
+
+# Large model files
+notebooks/models/*.pt
+notebooks/models/*.pth
+notebooks/models/*.h5
+notebooks/models/*.keras
+*.pt
+*.pth
+*.h5
+*.keras
+
+# Logs
+logs/
+*.log
+
+# OS
+.DS_Store
+Thumbs.db
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# Secrets
+.env
+*.env
+
+# Archive (local cleanup folder, not for repo)
+archive/
