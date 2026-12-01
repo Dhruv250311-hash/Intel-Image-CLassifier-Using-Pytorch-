@@ -1,0 +1,21 @@
+# Configuration for Intel Image Classification Project
+
+model:
+  name: "intel_classifier"
+  type: "cnn"
+  input_shape: [150, 150, 3]
+
+training:
+  epochs: 50
+  batch_size: 32
+  learning_rate: 0.001
+  validation_split: 0.2
+
+data:
+  raw_path: "data/raw"
+  processed_path: "data/processed"
+  external_path: "data/external"
+
+output:
+  models_path: "models"
+  logs_path: "logs"
